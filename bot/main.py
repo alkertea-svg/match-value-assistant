@@ -43,6 +43,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         response = await client.chat.completions.create(
             model=MODEL,
             messages=[{"role": "user", "content": user_message}],
+            max_tokens=1000,
         )
         reply = response.choices[0].message.content
         logger.info("OpenRouter response received")
