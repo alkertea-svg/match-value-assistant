@@ -41,3 +41,8 @@ timeoutMs = 20000
 
 [nix]
 channel = "stable-25_05"
+
+[userenv]
+
+[userenv.shared]
+ODDS_API_KEY = "fd911a9b0aafad6a3bcdf18ad43ced74"
