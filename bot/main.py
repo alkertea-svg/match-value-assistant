@@ -18,7 +18,7 @@ client = AsyncOpenAI(
     base_url="https://openrouter.ai/api/v1",
 )
 
-MODEL = "deepseek/deepseek-r1-0528:free"
+MODEL = "deepseek/deepseek-r1-0528"
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
