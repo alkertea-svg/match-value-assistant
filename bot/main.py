@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 from openai import AsyncOpenAI, RateLimitError, APIStatusError
+from tennis_stats import get_tennis_stats
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -250,6 +251,31 @@ async def odds_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.message.reply_text(f"⚠️ Неожиданная ошибка: {e}")
 
 
+async def tennis_stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    args = context.args
+    if not args:
+        await update.message.reply_text(
+            "ℹ️ Использование:\n"
+            "`/tennis_stats Синнер Алькарас` — сравнить двух игроков\n"
+            "`/tennis_stats Синнер` — статистика одного игрока",
+            parse_mode="Markdown",
+        )
+        return
+
+    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+    await update.message.reply_text("⏳ Загружаю данные, это может занять несколько секунд...")
+
+    try:
+        if len(args) >= 2:
+            result = await get_tennis_stats(args[0], " ".join(args[1:]))
+        else:
+            result = await get_tennis_stats(args[0])
+        await update.message.reply_text(result, parse_mode="Markdown")
+    except Exception as e:
+        logger.error("tennis_stats error: %s", e)
+        await update.message.reply_text(f"⚠️ Ошибка при получении статистики: {e}")
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_message = update.message.text
     logger.info("Received message from %s: %s", update.effective_user.username, user_message)
@@ -286,6 +312,7 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("odds", odds_command))
+    app.add_handler(CommandHandler("tennis_stats", tennis_stats_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     logger.info("Bot is running with model: %s", MODEL)
