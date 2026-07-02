@@ -6,6 +6,7 @@ from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 from openai import AsyncOpenAI, RateLimitError, APIStatusError
 from tennis_stats import get_tennis_stats
+from analyze import collect_match_data, build_prompt, ANALYZE_SYSTEM_PROMPT
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -276,6 +277,58 @@ async def tennis_stats_command(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.message.reply_text(f"⚠️ Ошибка при получении статистики: {e}")
 
 
+async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    args = context.args
+    if not args or len(args) < 2:
+        await update.message.reply_text(
+            "ℹ️ Использование:\n"
+            "`/analyze Sinner Alcaraz`\n\n"
+            "Команда собирает реальные коэффициенты букмекеров и статистику матчей, "
+            "затем передаёт данные DeepSeek для анализа.",
+            parse_mode="Markdown",
+        )
+        return
+
+    player1 = args[0]
+    player2 = " ".join(args[1:])
+
+    await update.message.reply_text(
+        f"⏳ Собираю данные по матчу *{player1} vs {player2}*...\n"
+        f"Это займёт несколько секунд.",
+        parse_mode="Markdown",
+    )
+    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+
+    try:
+        match_data = await collect_match_data(player1, player2, ODDS_API_KEY)
+        prompt = build_prompt(match_data)
+        logger.info("Analyze: data collected for %s vs %s, gaps: %s",
+                    player1, player2, match_data.get("data_gaps"))
+
+        response = await client.chat.completions.create(
+            model=MODEL,
+            messages=[
+                {"role": "system", "content": ANALYZE_SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=1000,
+        )
+        reply = response.choices[0].message.content
+        logger.info("Analyze response received for %s vs %s", player1, player2)
+
+    except RateLimitError as e:
+        logger.error("RateLimitError in /analyze: %s", e)
+        reply = f"⚠️ Ошибка лимита запросов OpenRouter: {e}"
+    except APIStatusError as e:
+        logger.error("APIStatusError in /analyze %s: %s", e.status_code, e.message)
+        reply = f"⚠️ Ошибка API {e.status_code}: {e.message}"
+    except Exception as e:
+        logger.error("Unexpected error in /analyze: %s", e)
+        reply = f"⚠️ Неожиданная ошибка: {e}"
+
+    await update.message.reply_text(reply, parse_mode="Markdown")
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_message = update.message.text
     logger.info("Received message from %s: %s", update.effective_user.username, user_message)
@@ -313,6 +366,7 @@ def main() -> None:
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("odds", odds_command))
     app.add_handler(CommandHandler("tennis_stats", tennis_stats_command))
+    app.add_handler(CommandHandler("analyze", analyze_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     logger.info("Bot is running with model: %s", MODEL)
