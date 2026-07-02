@@ -8,28 +8,51 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
+BASE = "http://www.tennis-data.co.uk"
+
+ATP_TOURNAMENTS = [
+    "ausopen", "frenchopen", "wimbledon", "usopen",
+    "dubai", "indian_wells", "miami", "monte_carlo",
+    "madrid", "rome", "cincinnati", "shanghai",
+    "paris", "vienna", "basel", "stockholm",
+]
+
+WTA_TOURNAMENTS = [
+    "ausopen", "frenchopen", "wimbledon", "usopen",
+    "indian_wells", "miami", "madrid", "rome",
+    "cincinnati", "montreal", "beijing",
+]
+
 YEARS = [2022, 2023, 2024, 2025]
 
-ATP_URL = "https://raw.githubusercontent.com/JeffSackmann/tennis_atp/master/atp_matches_{year}.csv"
-WTA_URL = "https://raw.githubusercontent.com/JeffSackmann/tennis_wta/master/wta_matches_{year}.csv"
+SURFACE_RU = {
+    "Hard":   "Хард",
+    "Clay":   "Грунт",
+    "Grass":  "Трава",
+    "Carpet": "Ковёр",
+    "I. Hard":"Хард (в зале)",
+}
 
 _cache: list[dict] | None = None
 
-SURFACE_RU = {
-    "Hard": "Хард",
-    "Clay": "Грунт",
-    "Grass": "Трава",
-    "Carpet": "Ковёр",
-}
 
-
-async def _fetch_csv(url: str) -> list[dict]:
-    async with httpx.AsyncClient(timeout=20) as http:
-        resp = await http.get(url)
-    if resp.status_code != 200:
+async def _fetch_csv(url: str, tour: str) -> list[dict]:
+    try:
+        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as http:
+            resp = await http.get(url)
+        if resp.status_code != 200:
+            return []
+        reader = csv.DictReader(io.StringIO(resp.text))
+        rows = []
+        for row in reader:
+            if row.get("Winner", "").strip():
+                row["_tour"] = tour
+                rows.append(row)
+        logger.info("Fetched %d rows from %s", len(rows), url)
+        return rows
+    except Exception as e:
+        logger.error("Failed to fetch %s: %s", url, e)
         return []
-    reader = csv.DictReader(io.StringIO(resp.text))
-    return list(reader)
 
 
 async def _load_data() -> list[dict]:
@@ -37,19 +60,19 @@ async def _load_data() -> list[dict]:
     if _cache is not None:
         return _cache
 
-    logger.info("Loading tennis CSV data from Jeff Sackmann datasets...")
+    logger.info("Loading tennis data from tennis-data.co.uk ...")
     all_rows: list[dict] = []
+
     for year in YEARS:
-        for url_tpl in (ATP_URL, WTA_URL):
-            url = url_tpl.format(year=year)
-            rows = await _fetch_csv(url)
-            for row in rows:
-                row["_tour"] = "ATP" if "tennis_atp" in url else "WTA"
-            all_rows.extend(rows)
-            logger.info("Loaded %d rows from %s", len(rows), url)
+        for t in ATP_TOURNAMENTS:
+            url = f"{BASE}/{year}/{t}.csv"
+            all_rows.extend(await _fetch_csv(url, "ATP"))
+        for t in WTA_TOURNAMENTS:
+            url = f"{BASE}/{year}w/{t}.csv"
+            all_rows.extend(await _fetch_csv(url, "WTA"))
 
     _cache = all_rows
-    logger.info("Total tennis rows loaded: %d", len(all_rows))
+    logger.info("Total rows cached: %d", len(all_rows))
     return _cache
 
 
@@ -58,54 +81,52 @@ def _normalize(name: str) -> str:
 
 
 def _find_canonical(query: str, rows: list[dict]) -> str | None:
-    """Return the canonical player name matching the query (case-insensitive substring)."""
     q = _normalize(query)
-    seen: dict[str, int] = defaultdict(int)
+    counts: dict[str, int] = defaultdict(int)
     for row in rows:
-        for field in ("winner_name", "loser_name"):
+        for field in ("Winner", "Loser"):
             name = row.get(field, "").strip()
             if name and q in _normalize(name):
-                seen[name] += 1
-    if not seen:
+                counts[name] += 1
+    if not counts:
         return None
-    return max(seen, key=lambda n: seen[n])
+    return max(counts, key=lambda n: counts[n])
 
 
 def _parse_date(row: dict) -> datetime:
-    try:
-        return datetime.strptime(row.get("tourney_date", "19700101"), "%Y%m%d")
-    except ValueError:
-        return datetime(1970, 1, 1)
+    raw = row.get("Date", "").strip()
+    for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%m/%d/%Y"):
+        try:
+            return datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+    return datetime(1970, 1, 1)
 
 
 def _player_matches(name: str, rows: list[dict]) -> list[dict]:
-    """All matches involving this player, sorted newest first."""
     result = [
         r for r in rows
-        if r.get("winner_name", "").strip() == name or r.get("loser_name", "").strip() == name
+        if r.get("Winner", "").strip() == name or r.get("Loser", "").strip() == name
     ]
     result.sort(key=_parse_date, reverse=True)
     return result
 
 
 def _surface_rates(name: str, matches: list[dict]) -> dict[str, tuple[int, int]]:
-    """Returns {surface: (wins, total)} for each surface."""
     stats: dict[str, list[int]] = defaultdict(lambda: [0, 0])
     for m in matches:
-        surface = m.get("surface", "").strip() or "Unknown"
-        won = m.get("winner_name", "").strip() == name
+        surface = m.get("Surface", "").strip() or "Unknown"
         stats[surface][1] += 1
-        if won:
+        if m.get("Winner", "").strip() == name:
             stats[surface][0] += 1
     return {s: (v[0], v[1]) for s, v in stats.items()}
 
 
-def _h2h(name1: str, name2: str, matches: list[dict]) -> tuple[int, int]:
-    """Returns (name1_wins, name2_wins) in head-to-head."""
+def _h2h(name1: str, name2: str, rows: list[dict]) -> tuple[int, int]:
     w1 = w2 = 0
-    for m in matches:
-        winner = m.get("winner_name", "").strip()
-        loser = m.get("loser_name", "").strip()
+    for m in rows:
+        winner = m.get("Winner", "").strip()
+        loser = m.get("Loser", "").strip()
         if winner == name1 and loser == name2:
             w1 += 1
         elif winner == name2 and loser == name1:
@@ -114,39 +135,32 @@ def _h2h(name1: str, name2: str, matches: list[dict]) -> tuple[int, int]:
 
 
 def _recent_form(name: str, matches: list[dict], n: int = 10) -> list[str]:
-    recent = matches[:n]
-    return ["✅" if m.get("winner_name", "").strip() == name else "❌" for m in recent]
+    return [
+        "✅" if m.get("Winner", "").strip() == name else "❌"
+        for m in matches[:n]
+    ]
 
 
 def _probability_estimate(
     name1: str, name2: str,
-    surface_rates1: dict, surface_rates2: dict,
+    rates1: dict, rates2: dict,
     h2h1: int, h2h2: int,
-    surface: str | None = None,
 ) -> tuple[float, float]:
-    """Simple probability estimate weighted from surface win rate and H2H."""
-    def win_rate(rates: dict, surf: str | None) -> float:
-        if surf and surf in rates:
-            w, t = rates[surf]
-            return w / t if t else 0.5
-        totals = list(rates.values())
-        total_w = sum(x[0] for x in totals)
-        total_t = sum(x[1] for x in totals)
+    def overall_rate(rates: dict) -> float:
+        total_w = sum(v[0] for v in rates.values())
+        total_t = sum(v[1] for v in rates.values())
         return total_w / total_t if total_t else 0.5
 
-    r1 = win_rate(surface_rates1, surface)
-    r2 = win_rate(surface_rates2, surface)
-
+    r1 = overall_rate(rates1)
+    r2 = overall_rate(rates2)
     base_sum = r1 + r2
     p1_base = r1 / base_sum if base_sum else 0.5
     p2_base = r2 / base_sum if base_sum else 0.5
 
-    h2h_total = h2h1 + h2h2
-    if h2h_total >= 3:
-        p1_h2h = h2h1 / h2h_total
-        p2_h2h = h2h2 / h2h_total
-        p1 = 0.6 * p1_base + 0.4 * p1_h2h
-        p2 = 0.6 * p2_base + 0.4 * p2_h2h
+    h_total = h2h1 + h2h2
+    if h_total >= 3:
+        p1 = 0.6 * p1_base + 0.4 * (h2h1 / h_total)
+        p2 = 0.6 * p2_base + 0.4 * (h2h2 / h_total)
     else:
         p1, p2 = p1_base, p2_base
 
@@ -154,18 +168,28 @@ def _probability_estimate(
     return round(p1 / total * 100, 1), round(p2 / total * 100, 1)
 
 
-def _format_last_matches(name: str, matches: list[dict], n: int = 10) -> str:
-    recent = matches[:n]
+def _surface_block(rates: dict) -> str:
     lines = []
-    for m in recent:
+    for surf in ("Hard", "Clay", "Grass", "I. Hard"):
+        if surf in rates:
+            w, t = rates[surf]
+            pct = round(w / t * 100) if t else 0
+            label = SURFACE_RU.get(surf, surf)
+            lines.append(f"  {label}: {pct}% ({w}/{t})")
+    return "\n".join(lines) if lines else "  Нет данных"
+
+
+def _format_last_matches(name: str, matches: list[dict], n: int = 10) -> str:
+    lines = []
+    for m in matches[:n]:
         date = _parse_date(m).strftime("%d.%m.%Y")
-        surface = SURFACE_RU.get(m.get("surface", "").strip(), m.get("surface", "?"))
-        tourney = m.get("tourney_name", "?")
-        won = m.get("winner_name", "").strip() == name
-        opponent = m.get("loser_name", "").strip() if won else m.get("winner_name", "").strip()
-        score = m.get("score", "").strip() or "—"
-        result = "✅ Победа" if won else "❌ Поражение"
-        lines.append(f"{result} vs {opponent} ({score}) — {surface}, {tourney}, {date}")
+        surf_raw = m.get("Surface", "").strip()
+        surface = SURFACE_RU.get(surf_raw, surf_raw or "?")
+        tourney = m.get("Tournament", "?").strip()
+        won = m.get("Winner", "").strip() == name
+        opponent = m.get("Loser" if won else "Winner", "?").strip()
+        result = "✅" if won else "❌"
+        lines.append(f"{result} vs {opponent} — {surface}, {tourney}, {date}")
     return "\n".join(lines) if lines else "Нет данных"
 
 
@@ -173,16 +197,18 @@ async def get_tennis_stats(query1: str, query2: str | None = None) -> str:
     rows = await _load_data()
 
     if not rows:
-        return "⚠️ Не удалось загрузить данные. Попробуйте позже."
+        return (
+            "⚠️ Не удалось загрузить данные с tennis\\-data\\.co\\.uk\\. "
+            "Проверьте подключение к сети\\."
+        )
 
     name1 = _find_canonical(query1, rows)
     if not name1:
         return f"❌ Игрок *{query1}* не найден в базе данных (2022–2025)."
 
     matches1 = _player_matches(name1, rows)
-    surface_rates1 = _surface_rates(name1, matches1)
+    rates1 = _surface_rates(name1, matches1)
     form1 = _recent_form(name1, matches1)
-    last10_1 = _format_last_matches(name1, matches1)
 
     if query2:
         name2 = _find_canonical(query2, rows)
@@ -190,65 +216,52 @@ async def get_tennis_stats(query1: str, query2: str | None = None) -> str:
             return f"❌ Игрок *{query2}* не найден в базе данных (2022–2025)."
 
         matches2 = _player_matches(name2, rows)
-        surface_rates2 = _surface_rates(name2, matches2)
+        rates2 = _surface_rates(name2, matches2)
         form2 = _recent_form(name2, matches2)
-        last10_2 = _format_last_matches(name2, matches2)
         h2h1, h2h2 = _h2h(name1, name2, rows)
-        p1, p2 = _probability_estimate(name1, name2, surface_rates1, surface_rates2, h2h1, h2h2)
+        p1, p2 = _probability_estimate(name1, name2, rates1, rates2, h2h1, h2h2)
 
-        def surface_block(name: str, rates: dict) -> str:
-            lines = []
-            for surf in ("Hard", "Clay", "Grass"):
-                if surf in rates:
-                    w, t = rates[surf]
-                    pct = round(w / t * 100) if t else 0
-                    lines.append(f"  {SURFACE_RU[surf]}: {pct}% ({w}/{t})")
-            return "\n".join(lines) if lines else "  Нет данных"
+        h2h_note = ""
+        if h2h1 + h2h2 < 3:
+            h2h_note = " _(мало встреч, вероятность по общему винрейту)_"
 
         return (
             f"🎾 *Статистика: {name1} vs {name2}*\n"
-            f"_(данные Jeff Sackmann Tennis Abstract, 2022–2025)_\n\n"
+            f"_Источник: tennis\\-data\\.co\\.uk, 2022–2025_\n\n"
             f"―――――――――――\n\n"
             f"🤝 *Личные встречи (H2H):*\n"
-            f"  {name1}: {h2h1} {'победа' if h2h1 == 1 else 'побед'}\n"
-            f"  {name2}: {h2h2} {'победа' if h2h2 == 1 else 'побед'}\n\n"
-            f"―――――――――――\n\n"
+            f"  {name1}: {h2h1}\n"
+            f"  {name2}: {h2h2}\n\n"
             f"📈 *Форма — последние {len(form1)} матчей ({name1}):*\n"
             f"  {' '.join(form1)}\n\n"
             f"📈 *Форма — последние {len(form2)} матчей ({name2}):*\n"
             f"  {' '.join(form2)}\n\n"
             f"―――――――――――\n\n"
             f"🏟 *% побед по покрытию — {name1}:*\n"
-            f"{surface_block(name1, surface_rates1)}\n\n"
+            f"{_surface_block(rates1)}\n\n"
             f"🏟 *% побед по покрытию — {name2}:*\n"
-            f"{surface_block(name2, surface_rates2)}\n\n"
+            f"{_surface_block(rates2)}\n\n"
             f"―――――――――――\n\n"
-            f"🎯 *Базовая вероятность победы:*\n"
+            f"🎯 *Базовая вероятность победы:*{h2h_note}\n"
             f"  {name1}: {p1}%\n"
             f"  {name2}: {p2}%\n\n"
             f"―――――――――――\n\n"
-            f"📋 *Последние 10 матчей — {name1}:*\n{last10_1}\n\n"
-            f"📋 *Последние 10 матчей — {name2}:*\n{last10_2}"
+            f"📋 *Последние 10 матчей — {name1}:*\n{_format_last_matches(name1, matches1)}\n\n"
+            f"📋 *Последние 10 матчей — {name2}:*\n{_format_last_matches(name2, matches2)}"
         )
 
     else:
-        def surface_block(name: str, rates: dict) -> str:
-            lines = []
-            for surf in ("Hard", "Clay", "Grass"):
-                if surf in rates:
-                    w, t = rates[surf]
-                    pct = round(w / t * 100) if t else 0
-                    lines.append(f"  {SURFACE_RU[surf]}: {pct}% ({w}/{t})")
-            return "\n".join(lines) if lines else "  Нет данных"
-
+        total = len(matches1)
+        wins = sum(1 for m in matches1 if m.get("Winner", "").strip() == name1)
         return (
             f"🎾 *Статистика: {name1}*\n"
-            f"_(данные Jeff Sackmann Tennis Abstract, 2022–2025)_\n\n"
+            f"_Источник: tennis\\-data\\.co\\.uk, 2022–2025_\n\n"
             f"―――――――――――\n\n"
+            f"📊 *Общий результат:* {wins}W / {total - wins}L из {total} матчей\n\n"
             f"📈 *Форма — последние {len(form1)} матчей:*\n"
             f"  {' '.join(form1)}\n\n"
             f"🏟 *% побед по покрытию:*\n"
-            f"{surface_block(name1, surface_rates1)}\n\n"
+            f"{_surface_block(rates1)}\n\n"
             f"―――――――――――\n\n"
-            f"📋 *Последние 10 матчей:*\n{last10_1}"
+            f"📋 *Последние 10 матчей:*\n{_format_last_matches(name1, matches1)}"
         )
