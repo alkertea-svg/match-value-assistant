@@ -2,7 +2,7 @@ import os
 import logging
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, RateLimitError
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -34,12 +34,19 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
 
-    response = await openai_client.chat.completions.create(
-        model="gpt-4o-mini",
-        messages=[{"role": "user", "content": user_message}],
-    )
+    try:
+        response = await openai_client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": user_message}],
+        )
+        reply = response.choices[0].message.content
+    except RateLimitError as e:
+        if "insufficient_quota" in str(e):
+            reply = "OpenAI API quota is empty. Please add billing/credits."
+        else:
+            reply = "OpenAI rate limit reached. Please try again later."
+        logger.error("OpenAI RateLimitError: %s", e)
 
-    reply = response.choices[0].message.content
     await update.message.reply_text(reply)
 
 
