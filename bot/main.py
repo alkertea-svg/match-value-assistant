@@ -93,10 +93,119 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
 
 
+DEFAULT_SPORT_PREFIXES = [
+    "tennis_atp",
+    "tennis_wta",
+    "soccer_",
+    "basketball_nba",
+    "icehockey_nhl",
+]
+
+SPORT_FILTER_MAP = {
+    "tennis":     ["tennis_atp", "tennis_wta"],
+    "atp":        ["tennis_atp"],
+    "wta":        ["tennis_wta"],
+    "football":   ["soccer_"],
+    "soccer":     ["soccer_"],
+    "basketball": ["basketball_"],
+    "nba":        ["basketball_nba"],
+    "hockey":     ["icehockey_"],
+    "nhl":        ["icehockey_nhl"],
+}
+
+SPORT_EMOJI = {
+    "tennis":      "🎾",
+    "soccer":      "⚽",
+    "basketball":  "🏀",
+    "icehockey":   "🏒",
+}
+
+
+def _sport_emoji(sport_key: str) -> str:
+    for prefix, emoji in SPORT_EMOJI.items():
+        if sport_key.startswith(prefix):
+            return emoji
+    return "🏆"
+
+
+def _matches_filter(sport_key: str, prefixes: list[str]) -> bool:
+    return any(sport_key.startswith(p) for p in prefixes)
+
+
+def _pick_bookmaker(event: dict, home: str, away: str):
+    """Return (bookmaker_name, home_odds, away_odds, draw_odds) from Pinnacle if
+    available, otherwise the bookmaker with the highest home odds."""
+    bookmakers = event.get("bookmakers", [])
+    if not bookmakers:
+        return None, None, None, None
+
+    preferred = next((b for b in bookmakers if "pinnacle" in b.get("key", "").lower()), None)
+    candidates = [preferred] + [b for b in bookmakers if b is not preferred]
+
+    best = (None, None, None, None)
+    for bk in candidates:
+        if bk is None:
+            continue
+        for market in bk.get("markets", []):
+            if market.get("key") != "h2h":
+                continue
+            odds = {o["name"]: o["price"] for o in market.get("outcomes", [])}
+            h = odds.get(home)
+            a = odds.get(away)
+            d = odds.get("Draw")
+            if h and a:
+                if best[1] is None or h > best[1]:
+                    best = (bk.get("title", bk.get("key", "?")), h, a, d)
+        if preferred and best[0]:
+            break
+
+    return best
+
+
+def _format_event(event: dict) -> str:
+    home = event.get("home_team", "?")
+    away = event.get("away_team", "?")
+    sport_key = event.get("sport_key", "")
+    sport_title = event.get("sport_title", "?")
+    commence = event.get("commence_time", "")
+
+    try:
+        dt = datetime.fromisoformat(commence.replace("Z", "+00:00"))
+        time_str = dt.strftime("%d.%m %H:%M UTC")
+    except Exception:
+        time_str = commence
+
+    emoji = _sport_emoji(sport_key)
+    bk_name, home_odds, away_odds, draw_odds = _pick_bookmaker(event, home, away)
+
+    lines = [
+        f"{emoji} *{sport_title}*",
+        f"",
+        f"*{home} vs {away}*",
+        f"",
+    ]
+
+    if bk_name:
+        lines += [f"Букмекер: {bk_name}", f""]
+        odds_lines = [f"Коэффициенты:", f"{home} {home_odds}", f"{away} {away_odds}"]
+        if draw_odds:
+            odds_lines.append(f"Ничья {draw_odds}")
+        lines += odds_lines + [""]
+    else:
+        lines += ["_Коэффициенты недоступны_", ""]
+
+    lines.append(f"Начало: {time_str}")
+    return "\n".join(lines)
+
+
 async def odds_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+
+    sport_arg = " ".join(context.args).strip().lower() if context.args else ""
+    prefixes = SPORT_FILTER_MAP.get(sport_arg, DEFAULT_SPORT_PREFIXES) if sport_arg else DEFAULT_SPORT_PREFIXES
+
     try:
-        async with httpx.AsyncClient(timeout=10) as http:
+        async with httpx.AsyncClient(timeout=15) as http:
             resp = await http.get(
                 "https://api.the-odds-api.com/v4/sports/upcoming/odds/",
                 params={
@@ -106,59 +215,32 @@ async def odds_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                     "oddsFormat": "decimal",
                 },
             )
+
         if resp.status_code != 200:
             await update.message.reply_text(
                 f"⚠️ Ошибка The Odds API {resp.status_code}:\n{resp.text}"
             )
             return
 
-        events = resp.json()
-        if not events:
-            await update.message.reply_text("ℹ️ Предстоящих событий не найдено.")
+        all_events = resp.json()
+        filtered = [
+            e for e in all_events
+            if _matches_filter(e.get("sport_key", ""), prefixes)
+        ]
+
+        filtered.sort(key=lambda e: e.get("commence_time", ""))
+
+        if not filtered:
+            label = sport_arg if sport_arg else "выбранным видам спорта"
+            await update.message.reply_text(f"ℹ️ Событий по *{label}* не найдено.", parse_mode="Markdown")
             return
 
-        lines = ["🎲 *Предстоящие события и лучшие коэффициенты (топ 5):*\n"]
-        for event in events[:5]:
-            home = event.get("home_team", "?")
-            away = event.get("away_team", "?")
-            sport = event.get("sport_title", "?")
-            commence = event.get("commence_time", "")
-            try:
-                dt = datetime.fromisoformat(commence.replace("Z", "+00:00"))
-                dt_str = dt.strftime("%d.%m.%Y %H:%M UTC")
-            except Exception:
-                dt_str = commence
+        header = f"🎲 *Предстоящие события — топ 5*\n{'_(' + sport_arg + ')_' if sport_arg else ''}\n"
+        blocks = [_format_event(e) for e in filtered[:5]]
+        reply = header + "\n\n―――――――――――\n\n".join(blocks)
 
-            best_home = best_draw = best_away = None
-            for bookmaker in event.get("bookmakers", []):
-                for market in bookmaker.get("markets", []):
-                    if market.get("key") != "h2h":
-                        continue
-                    for outcome in market.get("outcomes", []):
-                        name = outcome.get("name")
-                        price = outcome.get("price", 0)
-                        if name == home:
-                            if best_home is None or price > best_home:
-                                best_home = price
-                        elif name == away:
-                            if best_away is None or price > best_away:
-                                best_away = price
-                        elif name == "Draw":
-                            if best_draw is None or price > best_draw:
-                                best_draw = price
-
-            odds_str = f"  • {home}: `{best_home or '—'}`\n  • {away}: `{best_away or '—'}`"
-            if best_draw:
-                odds_str += f"\n  • Ничья: `{best_draw}`"
-
-            lines.append(
-                f"🏆 *{home} vs {away}*\n"
-                f"📅 _{sport} | {dt_str}_\n"
-                f"{odds_str}\n"
-            )
-
-        await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
-        logger.info("Odds fetched: %d events shown", min(5, len(events)))
+        await update.message.reply_text(reply, parse_mode="Markdown")
+        logger.info("Odds fetched: %d events shown (filter: %s)", min(5, len(filtered)), sport_arg or "default")
 
     except httpx.RequestError as e:
         logger.error("Odds API request error: %s", e)
