@@ -1,0 +1,72 @@
+Update /analyze with strict current/live match logic.
+
+Requirements:
+
+1. /analyze must analyze ONLY live or upcoming tennis matches.
+
+2. The Odds API is the ONLY source allowed to decide whether a match is current, upcoming, or live.
+
+3. tennis-data.co.uk must NEVER be used to identify the current match, tournament, date, or live status.
+
+4. tennis-data.co.uk is allowed ONLY for historical stats after the match is found in The Odds API:
+- H2H
+- last 10 matches
+- surface win rate
+- historical form
+
+5. Flow:
+- Normalize player names first.
+- Search The Odds API for live/upcoming tennis odds.
+- If the match is found, continue.
+- If the match is NOT found, stop immediately.
+
+6. If match is NOT found in The Odds API, reply only:
+"⚠️ Матч не найден среди предстоящих или live-событий в линии букмекеров.
+Я анализирую только актуальные матчи.
+Попробуйте проверить командой /odds tennis."
+
+Do NOT call DeepSeek.
+Do NOT show old tournament data.
+Do NOT generate a prediction.
+
+7. If match IS found in The Odds API, use ONLY Odds API for:
+- event name
+- sport title
+- commence_time
+- bookmaker
+- odds
+- live/upcoming status
+- current score if available
+
+8. Live support:
+If match status is LIVE or IN_PLAY:
+- show "🔴 LIVE"
+- show current score if available.
+Example:
+"🎾 Счёт: Синнер 6–4 3–2 Алькарас"
+- if set/game/serving player is available, show it too.
+- if score is not available, show:
+"🔴 LIVE (счёт недоступен в API)"
+
+9. If match has not started:
+- show:
+"🕒 Начало: <commence_time>"
+
+10. DeepSeek prompt must include:
+"Analyze only the provided current/upcoming/live match from The Odds API. Do not invent tournaments, dates, odds, live status, schedules, or scores. If data is missing, say it is missing. If the match is live, include the current score in the analysis and explain how the live situation affects betting value. Never invent live scores."
+
+11. Final answer must clearly separate:
+- Актуальные данные матча from The Odds API
+- Историческая статистика from tennis-data.co.uk
+- Вывод и value analysis
+
+12. Add progress messages:
+"🔎 Ищу матч в актуальной линии букмекеров..."
+"✅ Матч найден в линии. Собираю статистику..."
+"🤖 Отправляю данные в DeepSeek..."
+or
+"⚠️ Матч не найден в актуальной линии."
+
+13. Restart the bot and test:
+- /analyze Сафиуллин Фонсека
+- /analyze Sinner Alcaraz

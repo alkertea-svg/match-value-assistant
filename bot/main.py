@@ -334,23 +334,50 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         parse_mode="Markdown",
     )
 
-    # ── Step 1: Odds ──────────────────────────────────────────────────────────
-    await update.message.reply_text(f"📡 Собираю коэффициенты для *{player1} vs {player2}*...", parse_mode="Markdown")
+    # ── Step 1: The Odds API — hard gate ──────────────────────────────────────
+    await update.message.reply_text("🔎 Ищу матч в актуальной линии букмекеров...")
     await context.bot.send_chat_action(chat_id=chat_id, action="typing")
 
     odds_data = None
     try:
         odds_data = await fetch_odds_data(player1, player2, ODDS_API_KEY)
-        if odds_data:
-            await update.message.reply_text(f"✅ Коэффициенты получены: {odds_data.get('bookmakers_count', 0)} букмекеров")
-        else:
-            await update.message.reply_text("⚠️ Матч не найден в The Odds API (не запланирован или имена не совпали)")
     except Exception as e:
-        logger.error("Odds step failed: %s", e)
-        await update.message.reply_text(f"❌ Ошибка при получении коэффициентов: `{e}`", parse_mode="Markdown")
+        logger.error("Odds API error in /analyze: %s", e)
+        await update.message.reply_text(
+            f"❌ Ошибка при обращении к The Odds API: `{e}`\n"
+            "Попробуйте позже или проверьте `/odds tennis`.",
+            parse_mode="Markdown",
+        )
+        return
 
-    # ── Step 2: Tennis stats ──────────────────────────────────────────────────
-    await update.message.reply_text("📊 Собираю статистику матчей...")
+    # Hard stop: match not in Odds API
+    if not odds_data:
+        logger.info("/analyze: match %s vs %s not found in Odds API", player1, player2)
+        await update.message.reply_text(
+            "⚠️ Матч не найден среди предстоящих или live-событий в линии букмекеров.\n"
+            "Я анализирую только актуальные матчи.\n"
+            "Попробуйте проверить командой /odds tennis"
+        )
+        return
+
+    # Show live / upcoming status
+    is_live = odds_data.get("is_live", False)
+    if is_live:
+        score = odds_data.get("live_score")
+        if score:
+            status_line = f"🔴 LIVE\n🎾 Счёт: {score}"
+        else:
+            status_line = "🔴 LIVE (счёт недоступен в API)"
+    else:
+        status_line = f"🕒 Начало: {odds_data.get('start_time', '—')}"
+
+    await update.message.reply_text(
+        f"✅ Матч найден в линии. {status_line}\n"
+        f"Букмекеров: {odds_data.get('bookmakers_count', 0)}"
+    )
+
+    # ── Step 2: Historical stats (tennis-data.co.uk) ──────────────────────────
+    await update.message.reply_text("✅ Матч найден в линии. Собираю статистику...")
     await context.bot.send_chat_action(chat_id=chat_id, action="typing")
 
     stats_data = None
@@ -362,32 +389,37 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             p2 = stats_data["player2"]["canonical_name"]
             h2h = stats_data["head_to_head"]
             await update.message.reply_text(
-                f"✅ Статистика загружена\n"
-                f"• {p1}: {stats_data['player1']['total_matches']} матчей\n"
-                f"• {p2}: {stats_data['player2']['total_matches']} матчей\n"
+                f"✅ Историческая статистика загружена\n"
+                f"• {p1}: {stats_data['player1']['total_matches']} матчей, "
+                f"{stats_data['player1']['overall_win_pct']}% побед\n"
+                f"• {p2}: {stats_data['player2']['total_matches']} матчей, "
+                f"{stats_data['player2']['overall_win_pct']}% побед\n"
                 f"• H2H: {h2h['player1_wins']}–{h2h['player2_wins']}"
             )
         else:
-            gap_text = "\n".join(f"• {g}" for g in stats_gaps) or "Игроки не найдены"
-            await update.message.reply_text(f"⚠️ Статистика недоступна:\n{gap_text}")
+            gap_text = "\n".join(f"• {g}" for g in stats_gaps) or "Игроки не найдены в базе"
+            await update.message.reply_text(
+                f"⚠️ Историческая статистика недоступна:\n{gap_text}\n"
+                "Анализ будет построен только на коэффициентах."
+            )
     except Exception as e:
-        logger.error("Stats step failed: %s", e)
-        await update.message.reply_text(f"❌ Ошибка при получении статистики: `{e}`", parse_mode="Markdown")
+        logger.error("Stats step failed in /analyze: %s", e)
+        stats_gaps.append(f"Ошибка загрузки статистики: {e}")
+        await update.message.reply_text(
+            f"⚠️ Ошибка при загрузке исторической статистики: `{e}`",
+            parse_mode="Markdown",
+        )
 
     # ── Step 3: DeepSeek ──────────────────────────────────────────────────────
     await update.message.reply_text("🤖 Отправляю данные в DeepSeek...")
     await context.bot.send_chat_action(chat_id=chat_id, action="typing")
 
     try:
-        payload = {
-            "players": {"player1": player1, "player2": player2},
-            "odds": odds_data,
-            "tennis_stats": stats_data,
-            "data_gaps": stats_gaps + ([] if odds_data else ["Коэффициенты букмекеров недоступны"]),
-        }
-        prompt = build_prompt(payload)
-        logger.info("Sending /analyze prompt to DeepSeek, payload keys: odds=%s stats=%s",
-                    bool(odds_data), bool(stats_data))
+        prompt = build_prompt(odds_data, stats_data, stats_gaps)
+        logger.info(
+            "Sending /analyze to DeepSeek: %s vs %s | live=%s | stats=%s",
+            player1, player2, is_live, bool(stats_data),
+        )
 
         response = await client.chat.completions.create(
             model=MODEL,

@@ -1,10 +1,13 @@
 """
-/analyze command helpers — separate fetch functions for odds and tennis stats,
-plus the prompt builder and system prompt for DeepSeek.
+/analyze command helpers.
+
+fetch_odds_data  — The Odds API (live + upcoming), hard source-of-truth for match existence.
+fetch_stats_data — tennis-data.co.uk (historical only, called AFTER match confirmed in Odds API).
+build_prompt     — Assembles the JSON payload for DeepSeek.
 """
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 
 import httpx
 
@@ -22,52 +25,73 @@ logger = logging.getLogger(__name__)
 
 ANALYZE_SYSTEM_PROMPT = """Ты — профессиональный аналитик ставок на теннис.
 
-Тебе передан структурированный JSON с реальными данными о матче. Твоя задача — провести строгий анализ ТОЛЬКО на основе этих данных.
+Тебе передан строго структурированный JSON с данными о матче из двух источников:
+1. "odds_api_data" — актуальные данные матча из The Odds API (коэффициенты, статус, начало, счёт).
+2. "historical_stats" — историческая статистика из tennis-data.co.uk (H2H, последние матчи, покрытие).
 
-Правила:
-- НЕ выдумывай факты, которых нет в JSON.
-- Если каких-то данных не хватает — явно укажи это в анализе.
-- Все вероятности и выводы должны быть обоснованы конкретными числами из JSON.
+СТРОГИЕ ПРАВИЛА:
+- Анализируй ТОЛЬКО предоставленный матч — конкретный, актуальный, из The Odds API.
+- НЕ выдумывай турниры, даты, коэффициенты, счёт, покрытие корта или любые другие факты.
+- Если матч в статусе LIVE — обязательно учти текущий счёт в анализе ценности ставок.
+- Если каких-то данных нет в JSON — явно укажи, что данные отсутствуют.
+- Все вероятности и выводы обосновывай КОНКРЕТНЫМИ числами из JSON.
+- Никогда не выдумывай live-счёт, если его нет в данных.
 - Отвечай строго на русском языке.
 
 Формат ответа (Markdown):
 
 🎾 *[Игрок 1] vs [Игрок 2]*
+[🔴 LIVE | 🕒 Предстоящий матч]
 
 ---
 
-📊 *Собранные данные*
-[Перечисли кратко, какие данные есть и каких нет]
+📋 *Актуальные данные матча (The Odds API)*
+• Статус: [LIVE / Предстоящий]
+• [Если LIVE]: Счёт: [счёт из JSON или "недоступен"]
+• Начало: [commence_time из JSON]
+• Лучшие коэффициенты: [из JSON]
+• Подразумеваемые вероятности: [из JSON]
+
+---
+
+📊 *Историческая статистика (tennis-data.co.uk)*
+• [Игрок 1]: [матчей, % побед, форма]
+• [Игрок 2]: [матчей, % побед, форма]
+• H2H: [из JSON]
+• Покрытие: [из JSON если есть]
 
 ---
 
 🎯 *Вероятность победы*
 • [Игрок 1]: X%
 • [Игрок 2]: X%
-[Обоснование цифрами из JSON]
+[Обоснование числами из обоих источников]
 
 💰 *Value Bet*
-[Конкретная ставка с обоснованием через коэффициенты из JSON. Если коэффициентов нет — укажи.]
+[Конкретная ставка с обоснованием через коэффициенты и статистику из JSON.
+Если матч LIVE — учти текущий счёт при оценке ценности.]
 
 ⚠️ *Уровень риска*: Низкий / Средний / Высокий
-[Обоснование]
 
-📈 *Прогноз счёта по сетам*
-[Прогноз с обоснованием из данных]
+📈 *Прогноз*
+[Прогноз с обоснованием строго из данных JSON.]
 
-🏆 *Лучшие рынки для ставок*
-• [рынок 1]
-• [рынок 2]
-
-📝 *Детальное объяснение*
-[3–5 предложений строго по данным из JSON.]"""
+📝 *Вывод*
+[3–5 предложений. Только факты из JSON.]"""
 
 
 async def fetch_odds_data(player1: str, player2: str, api_key: str) -> dict | None:
-    """Fetch odds from The Odds API for an event matching both player names.
-    Returns a compact dict or None if not found."""
+    """Search The Odds API (upcoming + live) for a tennis match.
+
+    Returns an enriched dict if found, None if not found.
+    Live score is fetched from the scores endpoint when match has started.
+    """
+    p1_lc = player1.lower()
+    p2_lc = player2.lower()
+
     try:
-        async with httpx.AsyncClient(timeout=15) as http:
+        async with httpx.AsyncClient(timeout=20) as http:
+            # Step A: get upcoming/live odds (covers all sports including in-play)
             resp = await http.get(
                 "https://api.the-odds-api.com/v4/sports/upcoming/odds/",
                 params={
@@ -77,67 +101,120 @@ async def fetch_odds_data(player1: str, player2: str, api_key: str) -> dict | No
                     "oddsFormat": "decimal",
                 },
             )
+
         if resp.status_code != 200:
-            logger.warning("Odds API %s: %s", resp.status_code, resp.text[:200])
+            logger.warning("Odds API odds endpoint %s: %s", resp.status_code, resp.text[:300])
             return None
 
-        p1 = player1.lower()
-        p2 = player2.lower()
-
-        for event in resp.json():
+        events = resp.json()
+        matched_event = None
+        for event in events:
             home = event.get("home_team", "")
             away = event.get("away_team", "")
-            if (p1 in home.lower() or p1 in away.lower()) and \
-               (p2 in home.lower() or p2 in away.lower()):
+            if (
+                (p1_lc in home.lower() or p1_lc in away.lower()) and
+                (p2_lc in home.lower() or p2_lc in away.lower())
+            ):
+                matched_event = event
+                break
 
-                bookmakers = []
-                for bk in event.get("bookmakers", []):
-                    for market in bk.get("markets", []):
-                        if market.get("key") != "h2h":
-                            continue
-                        odds = {o["name"]: o["price"] for o in market.get("outcomes", [])}
-                        if odds.get(home) and odds.get(away):
-                            entry = {
-                                "bookmaker": bk.get("title", bk.get("key")),
-                                home: odds[home],
-                                away: odds[away],
-                            }
-                            if odds.get("Draw"):
-                                entry["Draw"] = odds["Draw"]
-                            bookmakers.append(entry)
+        if not matched_event:
+            return None
 
-                commence = event.get("commence_time", "")
-                try:
-                    dt = datetime.fromisoformat(commence.replace("Z", "+00:00"))
-                    start_str = dt.strftime("%d.%m.%Y %H:%M UTC")
-                except Exception:
-                    start_str = commence
+        home = matched_event.get("home_team", "")
+        away = matched_event.get("away_team", "")
+        sport_key = matched_event.get("sport_key", "")
+        event_id = matched_event.get("id", "")
+        commence_raw = matched_event.get("commence_time", "")
 
-                def best(bks, key):
-                    vals = [b[key] for b in bks if b.get(key)]
-                    return max(vals) if vals else None
+        # Determine live vs upcoming
+        now_utc = datetime.now(timezone.utc)
+        try:
+            commence_dt = datetime.fromisoformat(commence_raw.replace("Z", "+00:00"))
+            is_live = commence_dt <= now_utc
+            start_str = commence_dt.strftime("%d.%m.%Y %H:%M UTC")
+        except Exception:
+            is_live = False
+            start_str = commence_raw
 
-                bh = best(bookmakers, home)
-                ba = best(bookmakers, away)
+        # Step B: if live (or recently started), try to get score
+        live_score = None
+        if is_live and sport_key:
+            try:
+                async with httpx.AsyncClient(timeout=10) as http:
+                    score_resp = await http.get(
+                        f"https://api.the-odds-api.com/v4/sports/{sport_key}/scores/",
+                        params={"apiKey": api_key, "daysFrom": 1},
+                    )
+                if score_resp.status_code == 200:
+                    for se in score_resp.json():
+                        if se.get("id") == event_id or (
+                            se.get("home_team", "").lower() == home.lower() and
+                            se.get("away_team", "").lower() == away.lower()
+                        ):
+                            completed = se.get("completed", False)
+                            scores = se.get("scores")
+                            if scores:
+                                score_parts = []
+                                for s in scores:
+                                    score_parts.append(f"{s['name']} {s['score']}")
+                                live_score = " | ".join(score_parts)
+                                if completed:
+                                    is_live = False
+                            break
+            except Exception as e:
+                logger.warning("Scores endpoint error: %s", e)
 
-                return {
-                    "sport": event.get("sport_title"),
-                    "start_time": start_str,
-                    "home_team": home,
-                    "away_team": away,
-                    "bookmakers_count": len(bookmakers),
-                    "bookmakers": bookmakers[:6],
-                    "best_odds": {
-                        home: bh,
-                        away: ba,
-                        "implied_probability": {
-                            home: round(1 / bh * 100, 1) if bh else None,
-                            away: round(1 / ba * 100, 1) if ba else None,
-                        },
-                    },
-                }
+        # Build bookmakers list
+        bookmakers = []
+        for bk in matched_event.get("bookmakers", []):
+            for market in bk.get("markets", []):
+                if market.get("key") != "h2h":
+                    continue
+                odds_map = {o["name"]: o["price"] for o in market.get("outcomes", [])}
+                if odds_map.get(home) and odds_map.get(away):
+                    entry = {
+                        "bookmaker": bk.get("title", bk.get("key")),
+                        home: odds_map[home],
+                        away: odds_map[away],
+                    }
+                    if odds_map.get("Draw"):
+                        entry["Draw"] = odds_map["Draw"]
+                    bookmakers.append(entry)
 
-        return None
+        def best_odds(key: str) -> float | None:
+            vals = [b[key] for b in bookmakers if b.get(key)]
+            return max(vals) if vals else None
+
+        bh = best_odds(home)
+        ba = best_odds(away)
+
+        result = {
+            "sport": matched_event.get("sport_title"),
+            "sport_key": sport_key,
+            "home_team": home,
+            "away_team": away,
+            "is_live": is_live,
+            "start_time": start_str,
+            "bookmakers_count": len(bookmakers),
+            "bookmakers": bookmakers[:6],
+            "best_odds": {
+                home: bh,
+                away: ba,
+                "implied_probability": {
+                    home: round(1 / bh * 100, 1) if bh else None,
+                    away: round(1 / ba * 100, 1) if ba else None,
+                },
+            },
+        }
+        if live_score is not None:
+            result["live_score"] = live_score
+
+        logger.info(
+            "Odds API match found: %s vs %s | live=%s | score=%s | bookmakers=%d",
+            home, away, is_live, live_score, len(bookmakers),
+        )
+        return result
 
     except Exception as e:
         logger.error("fetch_odds_data error: %s", e)
@@ -145,7 +222,8 @@ async def fetch_odds_data(player1: str, player2: str, api_key: str) -> dict | No
 
 
 async def fetch_stats_data(player1: str, player2: str) -> tuple[dict | None, list[str]]:
-    """Load tennis CSV data and return (stats_dict, gaps_list)."""
+    """Load historical tennis CSV data. Returns (stats_dict, gaps_list).
+    Call ONLY after match is confirmed in The Odds API."""
     gaps = []
 
     rows = await _load_data()
@@ -186,12 +264,13 @@ async def fetch_stats_data(player1: str, player2: str) -> tuple[dict | None, lis
         for m in matches[:10]:
             won = m.get("Winner", "").strip() == name
             date_raw = m.get("Date", "")
+            date_str = date_raw
             for fmt in ("%d/%m/%Y", "%Y-%m-%d"):
                 try:
                     date_str = datetime.strptime(date_raw, fmt).strftime("%d.%m.%Y")
                     break
                 except ValueError:
-                    date_str = date_raw
+                    pass
             result.append({
                 "result": "W" if won else "L",
                 "opponent": (m.get("Loser") if won else m.get("Winner", "")).strip(),
@@ -205,7 +284,8 @@ async def fetch_stats_data(player1: str, player2: str) -> tuple[dict | None, lis
     wins2 = sum(1 for m in matches2 if m.get("Winner", "").strip() == name2)
 
     stats = {
-        "source": "tennis-data.co.uk (2022–2025)",
+        "source": "tennis-data.co.uk (2022–2025, исторические данные)",
+        "note": "Используется ТОЛЬКО для исторической статистики. Не является источником информации о текущем матче.",
         "player1": {
             "canonical_name": name1,
             "total_matches": len(matches1),
@@ -234,10 +314,23 @@ async def fetch_stats_data(player1: str, player2: str) -> tuple[dict | None, lis
     return stats, gaps
 
 
-def build_prompt(payload: dict) -> str:
+def build_prompt(odds_data: dict, stats_data: dict | None, stats_gaps: list[str]) -> str:
+    payload = {
+        "instruction": (
+            "Analyze ONLY the provided current/upcoming/live match from The Odds API. "
+            "Do not invent tournaments, dates, odds, live status, schedules, or scores. "
+            "If data is missing, say it is missing. "
+            "If the match is live, include the current score in the analysis and explain "
+            "how the live situation affects betting value. Never invent live scores."
+        ),
+        "odds_api_data": odds_data,
+        "historical_stats": stats_data,
+        "historical_stats_gaps": stats_gaps if stats_gaps else None,
+    }
     json_str = json.dumps(payload, ensure_ascii=False, indent=2)
     return (
         f"Данные о матче (JSON):\n\n```json\n{json_str}\n```\n\n"
-        f"Проведи детальный анализ строго по этим данным. "
-        f"Все утверждения обосновывай конкретными числами из JSON."
+        "Проведи детальный анализ строго по этим данным. "
+        "Чётко разделяй данные из The Odds API и исторические данные из tennis-data.co.uk. "
+        "Все утверждения обосновывай конкретными числами из JSON."
     )
