@@ -6,7 +6,7 @@ from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 from openai import AsyncOpenAI, RateLimitError, APIStatusError
 from tennis_stats import get_tennis_stats
-from analyze import collect_match_data, build_prompt, ANALYZE_SYSTEM_PROMPT
+from analyze import fetch_odds_data, fetch_stats_data, build_prompt, ANALYZE_SYSTEM_PROMPT
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -283,27 +283,69 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.message.reply_text(
             "ℹ️ Использование:\n"
             "`/analyze Sinner Alcaraz`\n\n"
-            "Команда собирает реальные коэффициенты букмекеров и статистику матчей, "
-            "затем передаёт данные DeepSeek для анализа.",
+            "Команда собирает коэффициенты и статистику, затем передаёт данные в DeepSeek.",
             parse_mode="Markdown",
         )
         return
 
     player1 = args[0]
     player2 = " ".join(args[1:])
+    chat_id = update.effective_chat.id
 
-    await update.message.reply_text(
-        f"⏳ Собираю данные по матчу *{player1} vs {player2}*...\n"
-        f"Это займёт несколько секунд.",
-        parse_mode="Markdown",
-    )
-    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+    # ── Step 1: Odds ──────────────────────────────────────────────────────────
+    await update.message.reply_text(f"📡 Собираю коэффициенты для *{player1} vs {player2}*...", parse_mode="Markdown")
+    await context.bot.send_chat_action(chat_id=chat_id, action="typing")
+
+    odds_data = None
+    try:
+        odds_data = await fetch_odds_data(player1, player2, ODDS_API_KEY)
+        if odds_data:
+            await update.message.reply_text(f"✅ Коэффициенты получены: {odds_data.get('bookmakers_count', 0)} букмекеров")
+        else:
+            await update.message.reply_text("⚠️ Матч не найден в The Odds API (не запланирован или имена не совпали)")
+    except Exception as e:
+        logger.error("Odds step failed: %s", e)
+        await update.message.reply_text(f"❌ Ошибка при получении коэффициентов: `{e}`", parse_mode="Markdown")
+
+    # ── Step 2: Tennis stats ──────────────────────────────────────────────────
+    await update.message.reply_text("📊 Собираю статистику матчей...")
+    await context.bot.send_chat_action(chat_id=chat_id, action="typing")
+
+    stats_data = None
+    stats_gaps = []
+    try:
+        stats_data, stats_gaps = await fetch_stats_data(player1, player2)
+        if stats_data:
+            p1 = stats_data["player1"]["canonical_name"]
+            p2 = stats_data["player2"]["canonical_name"]
+            h2h = stats_data["head_to_head"]
+            await update.message.reply_text(
+                f"✅ Статистика загружена\n"
+                f"• {p1}: {stats_data['player1']['total_matches']} матчей\n"
+                f"• {p2}: {stats_data['player2']['total_matches']} матчей\n"
+                f"• H2H: {h2h['player1_wins']}–{h2h['player2_wins']}"
+            )
+        else:
+            gap_text = "\n".join(f"• {g}" for g in stats_gaps) or "Игроки не найдены"
+            await update.message.reply_text(f"⚠️ Статистика недоступна:\n{gap_text}")
+    except Exception as e:
+        logger.error("Stats step failed: %s", e)
+        await update.message.reply_text(f"❌ Ошибка при получении статистики: `{e}`", parse_mode="Markdown")
+
+    # ── Step 3: DeepSeek ──────────────────────────────────────────────────────
+    await update.message.reply_text("🤖 Отправляю данные в DeepSeek...")
+    await context.bot.send_chat_action(chat_id=chat_id, action="typing")
 
     try:
-        match_data = await collect_match_data(player1, player2, ODDS_API_KEY)
-        prompt = build_prompt(match_data)
-        logger.info("Analyze: data collected for %s vs %s, gaps: %s",
-                    player1, player2, match_data.get("data_gaps"))
+        payload = {
+            "players": {"player1": player1, "player2": player2},
+            "odds": odds_data,
+            "tennis_stats": stats_data,
+            "data_gaps": stats_gaps + ([] if odds_data else ["Коэффициенты букмекеров недоступны"]),
+        }
+        prompt = build_prompt(payload)
+        logger.info("Sending /analyze prompt to DeepSeek, payload keys: odds=%s stats=%s",
+                    bool(odds_data), bool(stats_data))
 
         response = await client.chat.completions.create(
             model=MODEL,
@@ -311,22 +353,21 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 {"role": "system", "content": ANALYZE_SYSTEM_PROMPT},
                 {"role": "user", "content": prompt},
             ],
-            max_tokens=1000,
+            max_tokens=1200,
         )
         reply = response.choices[0].message.content
-        logger.info("Analyze response received for %s vs %s", player1, player2)
+        logger.info("DeepSeek analysis received for %s vs %s", player1, player2)
+        await update.message.reply_text(reply, parse_mode="Markdown")
 
     except RateLimitError as e:
-        logger.error("RateLimitError in /analyze: %s", e)
-        reply = f"⚠️ Ошибка лимита запросов OpenRouter: {e}"
+        logger.error("RateLimitError in /analyze DeepSeek: %s", e)
+        await update.message.reply_text(f"❌ Лимит запросов OpenRouter: `{e}`", parse_mode="Markdown")
     except APIStatusError as e:
-        logger.error("APIStatusError in /analyze %s: %s", e.status_code, e.message)
-        reply = f"⚠️ Ошибка API {e.status_code}: {e.message}"
+        logger.error("APIStatusError in /analyze DeepSeek %s: %s", e.status_code, e.message)
+        await update.message.reply_text(f"❌ Ошибка API {e.status_code}: `{e.message}`", parse_mode="Markdown")
     except Exception as e:
-        logger.error("Unexpected error in /analyze: %s", e)
-        reply = f"⚠️ Неожиданная ошибка: {e}"
-
-    await update.message.reply_text(reply, parse_mode="Markdown")
+        logger.error("Unexpected error in /analyze DeepSeek: %s", e)
+        await update.message.reply_text(f"❌ Неожиданная ошибка DeepSeek: `{e}`", parse_mode="Markdown")
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
