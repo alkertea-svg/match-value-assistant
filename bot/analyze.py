@@ -314,6 +314,93 @@ async def fetch_stats_data(player1: str, player2: str) -> tuple[dict | None, lis
     return stats, gaps
 
 
+def build_odds_based_analysis(odds_data: dict, stats_data: dict | None = None) -> str:
+    """Build a local, instant analysis from Odds API data (no AI call).
+    Used for LIVE matches and as DeepSeek fallback."""
+    home = odds_data.get("home_team", "?")
+    away = odds_data.get("away_team", "?")
+    is_live = odds_data.get("is_live", False)
+    score = odds_data.get("live_score")
+    start_time = odds_data.get("start_time", "—")
+    bookmakers_count = odds_data.get("bookmakers_count", 0)
+    best = odds_data.get("best_odds", {})
+
+    odds_home = best.get(home)
+    odds_away = best.get(away)
+
+    # Normalized implied probabilities
+    if odds_home and odds_away:
+        raw_home = 1 / odds_home
+        raw_away = 1 / odds_away
+        total = raw_home + raw_away
+        pct_home = round(raw_home / total * 100, 1)
+        pct_away = round(raw_away / total * 100, 1)
+        odds_block = (
+            f"💰 *Лучшие коэффициенты*\n"
+            f"• {home}: `{odds_home}` → {pct_home}%\n"
+            f"• {away}: `{odds_away}` → {pct_away}%\n"
+            f"_(нормализованные подразумеваемые вероятности)_"
+        )
+        if pct_home > pct_away:
+            fav, fav_pct, und, und_pct, und_odds = home, pct_home, away, pct_away, odds_away
+        else:
+            fav, fav_pct, und, und_pct, und_odds = away, pct_away, home, pct_home, odds_home
+        value_note = (
+            f"• Фаворит по линии: *{fav}* ({fav_pct}%)\n"
+            f"• Аутсайдер: *{und}* ({und_pct}%, кэф {und_odds})\n"
+        )
+    else:
+        odds_block = "💰 *Коэффициенты*: недоступны"
+        value_note = ""
+
+    # Score / status block
+    if is_live:
+        status_icon = "🔴 *LIVE*"
+        if score:
+            score_block = f"🎾 *Счёт*: {score}"
+        else:
+            score_block = "🎾 *Счёт*: недоступен в API"
+        rec = (
+            "⚡ *Рекомендация*: Для live-матча без полных данных лучше не входить агрессивно. "
+            "Дождитесь счёта или обновления линии."
+        )
+    else:
+        status_icon = "🕒 *Предстоящий матч*"
+        score_block = f"📅 Начало: {start_time}"
+        rec = "⚡ *Рекомендация*: Следите за обновлением линии перед матчем."
+
+    # H2H from historical stats if available
+    h2h_block = ""
+    if stats_data:
+        h2h = stats_data.get("head_to_head", {})
+        p1_wins = h2h.get("player1_wins", 0)
+        p2_wins = h2h.get("player2_wins", 0)
+        total_h2h = p1_wins + p2_wins
+        if total_h2h > 0:
+            cn1 = stats_data["player1"]["canonical_name"]
+            cn2 = stats_data["player2"]["canonical_name"]
+            h2h_block = (
+                f"\n📊 *H2H* (tennis-data.co.uk): "
+                f"{cn1} {p1_wins}–{p2_wins} {cn2}"
+            )
+
+    lines = [
+        f"🎾 *{home} vs {away}*",
+        status_icon,
+        score_block,
+        f"📋 Букмекеров в линии: {bookmakers_count}",
+        "",
+        odds_block,
+        "",
+        value_note.strip() if value_note else "",
+        h2h_block,
+        "",
+        "⚠️ *Уровень риска*: Высокий",
+        rec,
+    ]
+    return "\n".join(line for line in lines if line != "")
+
+
 def build_prompt(odds_data: dict, stats_data: dict | None, stats_gaps: list[str]) -> str:
     payload = {
         "instruction": (

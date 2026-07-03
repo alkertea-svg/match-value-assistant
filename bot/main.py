@@ -6,7 +6,7 @@ from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 from openai import AsyncOpenAI, RateLimitError, APIStatusError
 from tennis_stats import get_tennis_stats
-from analyze import fetch_odds_data, fetch_stats_data, build_prompt, ANALYZE_SYSTEM_PROMPT
+from analyze import fetch_odds_data, fetch_stats_data, build_prompt, build_odds_based_analysis, ANALYZE_SYSTEM_PROMPT
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -360,23 +360,34 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
-    # Show live / upcoming status
     is_live = odds_data.get("is_live", False)
+
+    # ── LIVE branch: local fast analysis, no DeepSeek, no stats fetch ─────────
     if is_live:
         score = odds_data.get("live_score")
         if score:
-            status_line = f"🔴 LIVE\n🎾 Счёт: {score}"
+            status_line = f"🔴 LIVE | 🎾 Счёт: {score}"
         else:
-            status_line = "🔴 LIVE (счёт недоступен в API)"
-    else:
-        status_line = f"🕒 Начало: {odds_data.get('start_time', '—')}"
+            status_line = "🔴 LIVE | Счёт недоступен в API"
+        await update.message.reply_text(
+            f"✅ Матч найден в линии. {status_line}\n"
+            f"Букмекеров: {odds_data.get('bookmakers_count', 0)}\n\n"
+            "_Для live-матча используется быстрый анализ по коэффициентам без обращения к DeepSeek._",
+            parse_mode="Markdown",
+        )
+        local_reply = build_odds_based_analysis(odds_data, stats_data=None)
+        await update.message.reply_text(local_reply, parse_mode="Markdown")
+        logger.info("/analyze LIVE fast-path done for %s vs %s", player1, player2)
+        return
 
+    # ── UPCOMING branch ────────────────────────────────────────────────────────
     await update.message.reply_text(
-        f"✅ Матч найден в линии. {status_line}\n"
+        f"✅ Матч найден в линии.\n"
+        f"🕒 Начало: {odds_data.get('start_time', '—')}\n"
         f"Букмекеров: {odds_data.get('bookmakers_count', 0)}"
     )
 
-    # ── Step 2: Historical stats (tennis-data.co.uk) ──────────────────────────
+    # Step 2: Historical stats (tennis-data.co.uk) — only for upcoming
     await update.message.reply_text("✅ Матч найден в линии. Собираю статистику...")
     await context.bot.send_chat_action(chat_id=chat_id, action="typing")
 
@@ -410,17 +421,16 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             parse_mode="Markdown",
         )
 
-    # ── Step 3: DeepSeek ──────────────────────────────────────────────────────
+    # Step 3: DeepSeek
     await update.message.reply_text("🤖 Отправляю данные в DeepSeek...")
     await context.bot.send_chat_action(chat_id=chat_id, action="typing")
 
     try:
         prompt = build_prompt(odds_data, stats_data, stats_gaps)
         logger.info(
-            "Sending /analyze to DeepSeek: %s vs %s | live=%s | stats=%s",
-            player1, player2, is_live, bool(stats_data),
+            "Sending /analyze to DeepSeek: %s vs %s | stats=%s",
+            player1, player2, bool(stats_data),
         )
-
         response = await client.chat.completions.create(
             model=MODEL,
             messages=[
@@ -429,9 +439,18 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             ],
             max_tokens=1200,
         )
-        reply = response.choices[0].message.content
-        logger.info("DeepSeek analysis received for %s vs %s", player1, player2)
-        await update.message.reply_text(reply, parse_mode="Markdown")
+        reply = (response.choices[0].message.content or "").strip()
+        logger.info("DeepSeek response length for %s vs %s: %d chars", player1, player2, len(reply))
+
+        if reply:
+            await update.message.reply_text(reply, parse_mode="Markdown")
+        else:
+            logger.warning("DeepSeek returned empty content for %s vs %s", player1, player2)
+            await update.message.reply_text(
+                "⚠️ DeepSeek не вернул текст. Показываю краткий анализ по коэффициентам."
+            )
+            local_reply = build_odds_based_analysis(odds_data, stats_data)
+            await update.message.reply_text(local_reply, parse_mode="Markdown")
 
     except RateLimitError as e:
         logger.error("RateLimitError in /analyze DeepSeek: %s", e)
@@ -441,7 +460,11 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.message.reply_text(f"❌ Ошибка API {e.status_code}: `{e.message}`", parse_mode="Markdown")
     except Exception as e:
         logger.error("Unexpected error in /analyze DeepSeek: %s", e)
-        await update.message.reply_text(f"❌ Неожиданная ошибка DeepSeek: `{e}`", parse_mode="Markdown")
+        await update.message.reply_text(
+            "⚠️ DeepSeek не вернул текст. Показываю краткий анализ по коэффициентам."
+        )
+        local_reply = build_odds_based_analysis(odds_data, stats_data)
+        await update.message.reply_text(local_reply, parse_mode="Markdown")
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
