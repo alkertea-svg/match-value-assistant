@@ -336,38 +336,35 @@ def build_odds_based_analysis(odds_data: dict, stats_data: dict | None = None) -
         pct_home = round(raw_home / total * 100, 1)
         pct_away = round(raw_away / total * 100, 1)
         odds_block = (
-            f"💰 *Лучшие коэффициенты*\n"
-            f"• {home}: `{odds_home}` → {pct_home}%\n"
-            f"• {away}: `{odds_away}` → {pct_away}%\n"
-            f"_(нормализованные подразумеваемые вероятности)_"
+            f"💰 Лучшие коэффициенты\n"
+            f"• {home}: {odds_home} ({pct_home}%)\n"
+            f"• {away}: {odds_away} ({pct_away}%)\n"
+            f"(нормализованные подразумеваемые вероятности)"
         )
         if pct_home > pct_away:
             fav, fav_pct, und, und_pct, und_odds = home, pct_home, away, pct_away, odds_away
         else:
             fav, fav_pct, und, und_pct, und_odds = away, pct_away, home, pct_home, odds_home
         value_note = (
-            f"• Фаворит по линии: *{fav}* ({fav_pct}%)\n"
-            f"• Аутсайдер: *{und}* ({und_pct}%, кэф {und_odds})\n"
+            f"• Фаворит по линии: {fav} ({fav_pct}%)\n"
+            f"• Аутсайдер: {und} ({und_pct}%, кэф {und_odds})"
         )
     else:
-        odds_block = "💰 *Коэффициенты*: недоступны"
+        odds_block = "💰 Коэффициенты: недоступны"
         value_note = ""
 
     # Score / status block
     if is_live:
-        status_icon = "🔴 *LIVE*"
-        if score:
-            score_block = f"🎾 *Счёт*: {score}"
-        else:
-            score_block = "🎾 *Счёт*: недоступен в API"
+        status_icon = "🔴 LIVE"
+        score_block = f"🎾 Счёт: {score}" if score else "🎾 Счёт: недоступен в API"
         rec = (
-            "⚡ *Рекомендация*: Для live-матча без полных данных лучше не входить агрессивно. "
+            "⚡ Рекомендация: для live-матча без полных данных лучше не входить агрессивно. "
             "Дождитесь счёта или обновления линии."
         )
     else:
-        status_icon = "🕒 *Предстоящий матч*"
+        status_icon = "🕒 Предстоящий матч"
         score_block = f"📅 Начало: {start_time}"
-        rec = "⚡ *Рекомендация*: Следите за обновлением линии перед матчем."
+        rec = "⚡ Рекомендация: следите за обновлением линии перед матчем."
 
     # H2H from historical stats if available
     h2h_block = ""
@@ -375,30 +372,26 @@ def build_odds_based_analysis(odds_data: dict, stats_data: dict | None = None) -
         h2h = stats_data.get("head_to_head", {})
         p1_wins = h2h.get("player1_wins", 0)
         p2_wins = h2h.get("player2_wins", 0)
-        total_h2h = p1_wins + p2_wins
-        if total_h2h > 0:
+        if p1_wins + p2_wins > 0:
             cn1 = stats_data["player1"]["canonical_name"]
             cn2 = stats_data["player2"]["canonical_name"]
-            h2h_block = (
-                f"\n📊 *H2H* (tennis-data.co.uk): "
-                f"{cn1} {p1_wins}–{p2_wins} {cn2}"
-            )
+            h2h_block = f"📊 H2H (tennis-data.co.uk): {cn1} {p1_wins}–{p2_wins} {cn2}"
 
     lines = [
-        f"🎾 *{home} vs {away}*",
+        f"🎾 {home} vs {away}",
         status_icon,
         score_block,
         f"📋 Букмекеров в линии: {bookmakers_count}",
         "",
         odds_block,
         "",
-        value_note.strip() if value_note else "",
+        value_note,
         h2h_block,
         "",
-        "⚠️ *Уровень риска*: Высокий",
+        "⚠️ Уровень риска: Высокий",
         rec,
     ]
-    return "\n".join(line for line in lines if line != "")
+    return "\n".join(line for line in lines if line)
 
 
 def build_prompt(odds_data: dict, stats_data: dict | None, stats_gaps: list[str]) -> str:
