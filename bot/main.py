@@ -371,23 +371,39 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     # ── LIVE branch: local fast analysis, no DeepSeek, no stats fetch ─────────
     if is_live:
-        logger.info("DEBUG Branch = LIVE for %s vs %s — returning local analysis", player1, player2)
+        logger.info("DEBUG Branch = LIVE for %s vs %s — entering isolated block", player1, player2)
         await update.message.reply_text("🔴 LIVE detected\nBranch = LIVE\nReturning local analysis")
-        score = odds_data.get("live_score")
-        if score:
-            status_line = f"🔴 LIVE | 🎾 Счёт: {score}"
-        else:
-            status_line = "🔴 LIVE | Счёт недоступен в API"
-        await update.message.reply_text(
-            f"✅ Матч найден в линии. {status_line}\n"
-            f"Букмекеров: {odds_data.get('bookmakers_count', 0)}\n\n"
-            "_Для live-матча используется быстрый анализ по коэффициентам без обращения к DeepSeek._",
-            parse_mode="Markdown",
-        )
-        local_reply = build_odds_based_analysis(odds_data, stats_data=None)
-        await update.message.reply_text(local_reply, parse_mode="Markdown")
-        logger.info("DEBUG LIVE fast-path complete, returning now")
-        return
+        try:
+            score = odds_data.get("live_score")
+            if score:
+                status_line = f"🔴 LIVE | 🎾 Счёт: {score}"
+            else:
+                status_line = "🔴 LIVE | Счёт недоступен в API"
+            await update.message.reply_text(
+                f"Матч найден в линии. {status_line}\n"
+                f"Букмекеров: {odds_data.get('bookmakers_count', 0)}\n"
+                f"Для live-матча используется быстрый анализ по коэффициентам.",
+            )
+            local_reply = build_odds_based_analysis(odds_data, stats_data=None)
+            logger.info("DEBUG build_odds_based_analysis returned %d chars", len(local_reply))
+            # Send without Markdown to avoid parse errors
+            await update.message.reply_text(local_reply)
+            logger.info("DEBUG LIVE reply sent, calling return now")
+        except Exception as live_exc:
+            logger.error("DEBUG LIVE branch exception: %s", live_exc, exc_info=True)
+            await update.message.reply_text(
+                f"[DEBUG] LIVE branch exception: {live_exc}\n"
+                "Используется текстовый fallback."
+            )
+            home = odds_data.get("home_team", player1)
+            away = odds_data.get("away_team", player2)
+            await update.message.reply_text(
+                f"LIVE: {home} vs {away}\n"
+                f"Букмекеров: {odds_data.get('bookmakers_count', 0)}\n"
+                f"Счёт: {odds_data.get('live_score', 'недоступен')}"
+            )
+        logger.info("DEBUG LIVE branch finished — returning")
+        return  # ← unconditional, outside the try/except
 
     # ── UPCOMING branch ────────────────────────────────────────────────────────
     logger.info("DEBUG Branch = UPCOMING for %s vs %s", player1, player2)
