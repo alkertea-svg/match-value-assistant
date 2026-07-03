@@ -361,9 +361,18 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     is_live = odds_data.get("is_live", False)
+    logger.info(
+        "DEBUG /analyze branch check: is_live=%s start_time=%s player1=%s player2=%s",
+        is_live, odds_data.get("start_time"), player1, player2,
+    )
+    await update.message.reply_text(
+        f"[DEBUG] is_live={is_live} | start_time={odds_data.get('start_time', '?')}"
+    )
 
     # ── LIVE branch: local fast analysis, no DeepSeek, no stats fetch ─────────
     if is_live:
+        logger.info("DEBUG Branch = LIVE for %s vs %s — returning local analysis", player1, player2)
+        await update.message.reply_text("🔴 LIVE detected\nBranch = LIVE\nReturning local analysis")
         score = odds_data.get("live_score")
         if score:
             status_line = f"🔴 LIVE | 🎾 Счёт: {score}"
@@ -377,10 +386,12 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         local_reply = build_odds_based_analysis(odds_data, stats_data=None)
         await update.message.reply_text(local_reply, parse_mode="Markdown")
-        logger.info("/analyze LIVE fast-path done for %s vs %s", player1, player2)
+        logger.info("DEBUG LIVE fast-path complete, returning now")
         return
 
     # ── UPCOMING branch ────────────────────────────────────────────────────────
+    logger.info("DEBUG Branch = UPCOMING for %s vs %s", player1, player2)
+    await update.message.reply_text("Branch = UPCOMING")
     await update.message.reply_text(
         f"✅ Матч найден в линии.\n"
         f"🕒 Начало: {odds_data.get('start_time', '—')}\n"
