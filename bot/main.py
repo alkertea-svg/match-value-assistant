@@ -25,6 +25,41 @@ client = AsyncOpenAI(
 
 MODEL = "deepseek/deepseek-r1-0528"
 
+
+async def normalize_tennis_players_with_ai(raw_player1: str, raw_player2: str) -> tuple[str, str]:
+    """Convert any input (Russian, misspelled, partial) to official ATP/WTA English names via DeepSeek.
+    Falls back to original input if AI call fails or returns invalid JSON."""
+    import json as _json
+    prompt = (
+        "Convert these tennis player names to their official ATP/WTA English names. "
+        "Return ONLY valid JSON with no extra text:\n"
+        '{"player1": "...", "player2": "..."}\n\n'
+        f"Input:\nplayer1: {raw_player1}\nplayer2: {raw_player2}"
+    )
+    try:
+        response = await client.chat.completions.create(
+            model=MODEL,
+            messages=[
+                {"role": "system", "content": "You are a tennis player name normalizer. Return ONLY valid JSON."},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=60,
+        )
+        text = response.choices[0].message.content.strip()
+        # Strip markdown code fences if present
+        if text.startswith("```"):
+            text = text.split("```")[1]
+            if text.startswith("json"):
+                text = text[4:]
+        data = _json.loads(text)
+        p1 = str(data.get("player1", raw_player1)).strip() or raw_player1
+        p2 = str(data.get("player2", raw_player2)).strip() or raw_player2
+        logger.info("Name normalization: '%s' -> '%s', '%s' -> '%s'", raw_player1, p1, raw_player2, p2)
+        return p1, p2
+    except Exception as e:
+        logger.warning("Name normalization failed (%s), using raw input", e)
+        return raw_player1, raw_player2
+
 SYSTEM_PROMPT = """Ты — профессиональный ассистент по спортивным ставкам. Всегда отвечай на русском языке, если пользователь не попросит иначе.
 
 Ты специализируешься на анализе матчей по футболу и теннису.
@@ -288,9 +323,16 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
-    player1 = args[0]
-    player2 = " ".join(args[1:])
+    raw1 = args[0]
+    raw2 = " ".join(args[1:])
     chat_id = update.effective_chat.id
+
+    # ── Step 0: AI name normalization ─────────────────────────────────────────
+    player1, player2 = await normalize_tennis_players_with_ai(raw1, raw2)
+    await update.message.reply_text(
+        f"🔎 Распознал игроков: *{player1} vs {player2}*",
+        parse_mode="Markdown",
+    )
 
     # ── Step 1: Odds ──────────────────────────────────────────────────────────
     await update.message.reply_text(f"📡 Собираю коэффициенты для *{player1} vs {player2}*...", parse_mode="Markdown")
